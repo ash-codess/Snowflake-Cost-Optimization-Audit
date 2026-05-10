@@ -1,0 +1,90 @@
+/*
+================================================================================
+  MONITORING — Query Cost Monitor
+================================================================================
+  PURPOSE:  Track per-query cost efficiency, identify regression in query
+            performance, and catch new expensive patterns early.
+
+  SCHEDULE: Daily or twice weekly
+================================================================================
+*/
+
+-- Top 20 most expensive queries from yesterday
+SELECT
+    QUERY_ID,
+    USER_NAME,
+    WAREHOUSE_NAME,
+    WAREHOUSE_SIZE,
+    QUERY_TYPE,
+    EXECUTION_STATUS,
+    ROUND(TOTAL_ELAPSED_TIME / 1000, 2)                   AS ELAPSED_SEC,
+    ROUND(BYTES_SCANNED / POWER(1024, 3), 2)              AS GB_SCANNED,
+    PARTITIONS_SCANNED,
+    PARTITIONS_TOTAL,
+    LEFT(QUERY_TEXT, 300)                                  AS QUERY_PREVIEW
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE START_TIME >= DATEADD('DAY', -1, CURRENT_DATE())
+  AND START_TIME < CURRENT_DATE()
+  AND WAREHOUSE_NAME IS NOT NULL
+ORDER BY TOTAL_ELAPSED_TIME DESC
+LIMIT 20;
+
+-- Failed queries costing credits yesterday
+SELECT
+    QUERY_ID,
+    USER_NAME,
+    WAREHOUSE_NAME,
+    QUERY_TYPE,
+    ERROR_CODE,
+    ROUND(TOTAL_ELAPSED_TIME / 1000, 2)                   AS ELAPSED_SEC,
+    LEFT(QUERY_TEXT, 200)                                  AS QUERY_PREVIEW
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE START_TIME >= DATEADD('DAY', -1, CURRENT_DATE())
+  AND START_TIME < CURRENT_DATE()
+  AND EXECUTION_STATUS = 'FAIL'
+  AND TOTAL_ELAPSED_TIME > 60000  -- > 1 minute
+ORDER BY TOTAL_ELAPSED_TIME DESC
+LIMIT 10;
+
+-- Query volume trend by query type (detects unusual spikes)
+SELECT
+    DATE_TRUNC('DAY', START_TIME)::DATE                   AS USAGE_DATE,
+    QUERY_TYPE,
+    COUNT(*)                                              AS QUERY_COUNT,
+    ROUND(SUM(TOTAL_ELAPSED_TIME) / 1000 / 3600, 2)      AS TOTAL_HOURS
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE START_TIME >= DATEADD('DAY', -7, CURRENT_TIMESTAMP())
+  AND WAREHOUSE_NAME IS NOT NULL
+GROUP BY USAGE_DATE, QUERY_TYPE
+HAVING COUNT(*) > 100
+ORDER BY USAGE_DATE DESC, TOTAL_HOURS DESC;
+
+-- New expensive query patterns (appeared in last 24 hours but not before)
+WITH recent AS (
+    SELECT DISTINCT QUERY_PARAMETERIZED_HASH
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+    WHERE START_TIME >= DATEADD('DAY', -1, CURRENT_TIMESTAMP())
+      AND TOTAL_ELAPSED_TIME > 300000  -- > 5 minutes
+      AND WAREHOUSE_NAME IS NOT NULL
+),
+older AS (
+    SELECT DISTINCT QUERY_PARAMETERIZED_HASH
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+    WHERE START_TIME >= DATEADD('DAY', -8, CURRENT_TIMESTAMP())
+      AND START_TIME < DATEADD('DAY', -1, CURRENT_TIMESTAMP())
+      AND WAREHOUSE_NAME IS NOT NULL
+)
+SELECT
+    qh.QUERY_PARAMETERIZED_HASH,
+    qh.USER_NAME,
+    qh.WAREHOUSE_NAME,
+    ROUND(qh.TOTAL_ELAPSED_TIME / 1000, 2)               AS ELAPSED_SEC,
+    LEFT(qh.QUERY_TEXT, 300)                              AS QUERY_PREVIEW
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY qh
+JOIN recent r ON qh.QUERY_PARAMETERIZED_HASH = r.QUERY_PARAMETERIZED_HASH
+LEFT JOIN older o ON qh.QUERY_PARAMETERIZED_HASH = o.QUERY_PARAMETERIZED_HASH
+WHERE o.QUERY_PARAMETERIZED_HASH IS NULL
+  AND qh.START_TIME >= DATEADD('DAY', -1, CURRENT_TIMESTAMP())
+  AND qh.TOTAL_ELAPSED_TIME > 300000
+ORDER BY qh.TOTAL_ELAPSED_TIME DESC
+LIMIT 15;
